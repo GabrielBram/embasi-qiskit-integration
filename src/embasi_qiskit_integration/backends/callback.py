@@ -24,7 +24,9 @@ is a genuine cross-check.
 Four-index ERIs are **not** derivable cheaply this way (they would cost one evaluation
 per orbital pair), so ``eri_mo`` / ``eri_mo_mixed`` come from an optional code-specific
 ``eri_provider``; without one the backend does not declare ``eri`` and the WF-in-DFT
-downfold refuses up front.  Each evaluation is a full QM-code invocation, so the
+downfold refuses up front.  A provider that also contracts its AO ERIs with a density
+(``get_jk``) supplies exact exchange when the code has no HF evaluator: ``J`` and ``K``
+are then ``(ij|kl) dm_kl`` and ``(ik|jl) dm_kl``.  Each evaluation is a full QM-code invocation, so the
 backend also does not declare ``arbitrary_dm_veff`` unless told the code is cheap enough
 for the reference protocol's SCF-in-SCF loop.
 """
@@ -33,7 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -135,8 +137,24 @@ def _real_block(block: Any, what: str) -> np.ndarray:
 # An evaluator is anything mapping a density to an Evaluation; LayerEvaluator is the
 # EmbASI one, tests inject their own.
 Evaluator = Callable[[DensityArg], Evaluation]
-# (mo_coeff,) -> (pq|rs) and (mo_a, mo_b) -> (p_a q_a|r_b s_b)
-EriProvider = Any
+
+
+class EriProvider(Protocol):
+    """Code-specific four-index ERIs, in chemists' notation and Hartree."""
+
+    def eri_mo(self, mo_coeff: np.ndarray) -> np.ndarray:
+        """``(pq|rs)`` over the orbitals ``mo_coeff`` ``(nao, nmo)``, shape ``(nmo,)*4``."""
+
+    def eri_mo_mixed(self, mo_a: np.ndarray, mo_b: np.ndarray) -> np.ndarray:
+        """``(p_a q_a|r_b s_b)`` for two equal-size orbital sets, shape ``(nmo,)*4``."""
+
+
+@runtime_checkable
+class JKProvider(Protocol):
+    """An :class:`EriProvider` that also contracts its AO ERIs with a density."""
+
+    def get_jk(self, dm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``(J[dm], K[dm])``: ``J_ij = (ij|kl) dm_kl``, ``K_ij = (ik|jl) dm_kl``."""
 
 
 class CallbackIntegrals:
@@ -147,15 +165,17 @@ class CallbackIntegrals:
         eval_hl: evaluator for the high-level calculator (``calc_base_hl``).
         eval_hf: evaluator for an *unrestricted Hartree-Fock* calculator on the same
             system and basis, used for ``veff_hf`` / ``get_k`` / ``veff_uhf``.  ``None``:
-            the code cannot do exact exchange, and ``exact_exchange`` is not declared.
+            the code cannot do exact exchange; ``exact_exchange`` is then declared only
+            if ``eri_provider`` is a :class:`JKProvider`, whose ``get_jk`` serves them.
         nao: number of AO basis functions (sizes the zero-density evaluation).
         basis_atoms: AO-to-atom map, ``(nao,)``; ``None`` if the code reports none.
         ao_labels: ``(atom, element, shell, m)`` per AO, if the code reports them.
         describe: fingerprint fields (``basis``, ``natm``, ``charge``, ``spin``,
             ``atom_coords``, ``atom_symbols``, and optionally ``xc_hl``).
         ll_spin_resolved: whether the low-level calculator has two spin channels.
-        eri_provider: object with ``eri_mo(c)`` and ``eri_mo_mixed(ca, cb)``, or
-            ``None`` (no ``eri`` capability).
+        eri_provider: an :class:`EriProvider` (``eri_mo(c)`` and
+            ``eri_mo_mixed(ca, cb)``), optionally also a :class:`JKProvider`, or ``None``
+            (no ``eri`` capability).
         cheap_evaluations: declare ``arbitrary_dm_veff`` (evaluations are cheap enough to
             sit inside an SCF loop -- true for an in-process code, not for a file-driven
             one).
@@ -196,6 +216,10 @@ class CallbackIntegrals:
         self._describe = dict(describe or {})
         self._ll_spin_resolved = bool(ll_spin_resolved)
         self._eri = eri_provider
+        # J/K from the ERIs, used only when there is no HF evaluator to derive them from.
+        self._eri_jk = (
+            eri_provider if eval_hf is None and isinstance(eri_provider, JKProvider) else None
+        )
         self._cheap = bool(cheap_evaluations)
         self._scf_status = scf_status
         self._hl_status = hl_status
@@ -206,7 +230,7 @@ class CallbackIntegrals:
     @property
     def capabilities(self) -> frozenset[str]:
         caps = {CAP_HCORE, CAP_ENERGY_ELEC}
-        if self._eval_hf is not None:
+        if self._eval_hf is not None or self._eri_jk is not None:
             caps.add(CAP_EXACT_EXCHANGE)
         if self._eri is not None:
             caps.add(CAP_ERI)
@@ -306,9 +330,19 @@ class CallbackIntegrals:
 
     # ---------------- exact exchange ---------------- #
     def _hf_pair(self, dm_a: np.ndarray, dm_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """``(v_alpha, v_beta)`` of the unrestricted-HF evaluator at ``(dm_a, dm_b)``."""
+        """``(v_alpha, v_beta)``, ``v_s = J[dm_a + dm_b] - K[dm_s]``, at ``(dm_a, dm_b)``.
+
+        From the unrestricted-HF evaluator, or else from the ERI provider's ``get_jk``.
+        """
         if self._eval_hf is None:
-            raise MissingCapabilityError("this backend's QM code has no exact exchange")
+            if self._eri_jk is None:
+                raise MissingCapabilityError("this backend's QM code has no exact exchange")
+            d_a, d_b = np.asarray(dm_a, dtype=float), np.asarray(dm_b, dtype=float)
+            j_tot = np.asarray(self._eri_jk.get_jk(d_a + d_b)[0])
+            k_a = np.asarray(self._eri_jk.get_jk(d_a)[1])
+            # A restricted density (veff_hf) needs one exchange build, not two.
+            k_b = k_a if np.array_equal(d_a, d_b) else np.asarray(self._eri_jk.get_jk(d_b)[1])
+            return j_tot - k_a, j_tot - k_b
         h = self._eval_hf((np.asarray(dm_a), np.asarray(dm_b))).hamiltonian
         h0 = self._at_zero("hf").hamiltonian
         if len(h) != 2:
@@ -316,7 +350,10 @@ class CallbackIntegrals:
         return h[0] - h0[0], h[1] - h0[1]
 
     def get_jk(self, dm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """``(J[dm], K[dm])`` from one UHF evaluation at ``(dm, 0)``."""
+        """``(J[dm], K[dm])`` from one UHF evaluation at ``(dm, 0)``, or the ERI provider."""
+        if self._eval_hf is None and self._eri_jk is not None:
+            j, k = self._eri_jk.get_jk(np.asarray(dm, dtype=float))
+            return np.asarray(j), np.asarray(k)
         v_a, v_b = self._hf_pair(dm, np.zeros_like(dm))
         return v_b, v_b - v_a
 

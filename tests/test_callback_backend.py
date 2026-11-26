@@ -198,6 +198,121 @@ def test_dft_only_backend_declares_and_refuses_exchange_and_eris():
         ints.ao_labels()
 
 
+class _AOERIs:
+    """An ERI provider like EmbASI's ``embasi.eri.AOERIs``: packed AO ERIs + J/K."""
+
+    def __init__(self, mol):
+        from pyscf import ao2mo
+
+        self.mol = mol
+        self.eri = ao2mo.restore(4, mol.intor("int2e"), mol.nao)
+        self.jk_calls = 0
+
+    def eri_mo(self, c):
+        from pyscf import ao2mo
+
+        return ao2mo.restore(1, ao2mo.incore.full(self.eri, c), c.shape[1])
+
+    def eri_mo_mixed(self, ca, cb):
+        from pyscf import ao2mo
+
+        n = ca.shape[1]
+        return ao2mo.incore.general(self.eri, (ca, ca, cb, cb), compact=False).reshape((n,) * 4)
+
+    def get_jk(self, dm):
+        from pyscf.scf import hf
+
+        self.jk_calls += 1
+        return hf.dot_eri_dm(self.eri, dm, hermi=1)
+
+
+class _MOOnly:
+    """An ERI provider without J/K (the original ``eri_provider`` contract)."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def eri_mo(self, c):
+        return self._inner.eri_mo(c)
+
+    def eri_mo_mixed(self, ca, cb):
+        return self._inner.eri_mo_mixed(ca, cb)
+
+
+@pytest.fixture(scope="module")
+def water_rhf():
+    from pyscf import gto, scf
+
+    mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="6-31g", verbose=0)
+    return mol, scf.RHF(mol).run()
+
+
+def test_eri_provider_supplies_exact_exchange_without_an_hf_evaluator(water_rhf):
+    """A code with ERIs but no HF calculator (SIESTA + QComp) gets J/K from the ERIs."""
+    mol, mf = water_rhf
+    nao = mol.nao
+    ev, _ = _fake(nao)
+    eris = _AOERIs(mol)
+    ints = CallbackIntegrals(ev, ev, None, nao=nao, eri_provider=eris)
+    assert {"eri", "exact_exchange"} <= ints.capabilities
+
+    dm = mf.make_rdm1()
+    vj, vk = mf.get_jk(mol, dm)
+    j, k = ints.get_jk(dm)
+    np.testing.assert_allclose(j, vj, atol=TOL)
+    np.testing.assert_allclose(k, vk, atol=TOL)
+    np.testing.assert_allclose(ints.get_k(dm), vk, atol=TOL)
+    np.testing.assert_allclose(ints.veff_hf(dm), mf.get_veff(mol, dm), atol=TOL)
+
+    c = mf.mo_coeff
+    da, db = c[:, :5] @ c[:, :5].T, c[:, :4] @ c[:, :4].T
+    from pyscf import scf
+
+    ra, rb = scf.UHF(mol).get_veff(mol, np.array([da, db]))
+    va, vb, e2 = ints.veff_uhf(da, db)
+    np.testing.assert_allclose(va, ra, atol=TOL)
+    np.testing.assert_allclose(vb, rb, atol=TOL)
+    re2 = 0.5 * (np.einsum("ij,ji", da, ra) + np.einsum("ij,ji", db, rb))
+    assert e2 == pytest.approx(re2, abs=1e-9)
+
+    sub = c[:, 2:6]
+    np.testing.assert_allclose(ints.eri_mo(sub), eris.eri_mo(sub), atol=TOL)
+
+
+def test_restricted_hf_potential_needs_one_exchange_build(water_rhf):
+    mol, mf = water_rhf
+    ev, _ = _fake(mol.nao)
+    eris = _AOERIs(mol)
+    ints = CallbackIntegrals(ev, ev, None, nao=mol.nao, eri_provider=eris)
+    ints.veff_hf(mf.make_rdm1())
+    assert eris.jk_calls == 2  # J of the total, K of one (shared) channel
+    eris.jk_calls = 0
+    ints.get_jk(mf.make_rdm1())
+    assert eris.jk_calls == 1
+
+
+def test_eri_provider_without_jk_declares_no_exact_exchange(water_rhf):
+    mol, _ = water_rhf
+    ev, _ = _fake(mol.nao)
+    ints = CallbackIntegrals(ev, ev, None, nao=mol.nao, eri_provider=_MOOnly(_AOERIs(mol)))
+    assert "eri" in ints.capabilities and "exact_exchange" not in ints.capabilities
+    with pytest.raises(MissingCapabilityError, match="exact exchange"):
+        ints.get_k(np.eye(mol.nao))
+
+
+def test_hf_evaluator_takes_precedence_over_eri_jk(water_rhf):
+    """With an HF evaluator present, J/K still come from it, not from the ERIs."""
+    mol, _ = water_rhf
+    nao = mol.nao
+    ev, _ = _fake(nao)
+    ev_hf, _ = _fake(nao, n_spin=2)
+    eris = _AOERIs(mol)
+    ints = CallbackIntegrals(ev, ev, ev_hf, nao=nao, eri_provider=eris)
+    ints.get_k(np.eye(nao))
+    ints.veff_hf(np.eye(nao))
+    assert eris.jk_calls == 0
+
+
 def test_hf_evaluator_must_be_unrestricted():
     ev, _ = _fake()
     ints = CallbackIntegrals(ev, ev, ev, nao=2)  # a restricted "HF" evaluator

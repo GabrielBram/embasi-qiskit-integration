@@ -368,6 +368,75 @@ def test_refused_qm_code_reports_its_reason_before_embasi_is_imported(monkeypatc
         build_adapter(EmbeddingWorkflow(_cli_parse_args=False, qm_code="siesta"), parallel=False)
 
 
+def _siesta_cfg(**over):
+    base = dict(xc_ll="PBE", xc_hl="HF", spin=0, unrestricted=False, relax_hf=False, basis="sto-3g")
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+def test_siesta_library_without_eris_is_detected(tmp_path, monkeypatch):
+    from embasi_qiskit_integration.backends import siesta
+
+    monkeypatch.delenv(siesta.ASI_LIB_ENV, raising=False)
+    assert not siesta.siesta_library_has_eris()
+    assert not siesta.siesta_library_has_eris(str(tmp_path / "no-such-lib.so"))
+    not_a_lib = tmp_path / "libsiesta.so"
+    not_a_lib.write_text("not an ELF file")
+    assert not siesta.siesta_library_has_eris(str(not_a_lib))
+
+
+@pytest.mark.parametrize(
+    "over, match",
+    [
+        (dict(relax_hf=True), "--relax_hf"),
+        (dict(spin=1), "restricted only"),
+        (dict(unrestricted=True), "restricted only"),
+    ],
+)
+def test_siesta_wf_path_refusals_with_eris(monkeypatch, over, match):
+    """With ERIs, xc_hl=HF builds, but what SIESTA cannot do is refused up front."""
+    from embasi_qiskit_integration.backends import siesta
+
+    monkeypatch.setattr(siesta, "siesta_library_has_eris", lambda path=None: True)
+    with pytest.raises(NotImplementedError, match=match):
+        siesta.build_siesta_backend(None, 0, _siesta_cfg(**over))
+
+
+def test_siesta_hf_high_level_potential_comes_from_the_eris():
+    """SiestaIntegrals: an HF high level's veff is the ERIs' J - K/2, not H[dm] - H[0]."""
+    from embasi_qiskit_integration.backends.callback import Evaluation
+    from embasi_qiskit_integration.backends.siesta import SiestaIntegrals
+
+    nao = 3
+    hcore = np.diag([1.0, 2.0, 3.0])
+
+    def ev(dm):  # a linear KS-like mean field, veff = 4 dm
+        d = np.asarray(dm[0]) + np.asarray(dm[1]) if isinstance(dm, tuple) else np.asarray(dm)
+        return Evaluation((hcore + 4 * d,), np.eye(nao), 0.0)
+
+    class Eris:  # J[d] = 2d, K[d] = d
+        def eri_mo(self, c):
+            raise AssertionError
+
+        def eri_mo_mixed(self, a, b):
+            raise AssertionError
+
+        def get_jk(self, dm):
+            return 2 * dm, dm
+
+    rng = np.random.default_rng(3)
+    x = rng.normal(size=(nao, nao))
+    dm = x + x.T
+    hf = SiestaIntegrals(ev, ev, None, hl_is_hf=True, nao=nao, eri_provider=Eris())
+    ks = SiestaIntegrals(ev, ev, None, hl_is_hf=False, nao=nao, eri_provider=Eris())
+    assert "exact_exchange" in hf.capabilities
+    np.testing.assert_allclose(hf.veff_hl(dm), hf.veff_hf(dm))
+    np.testing.assert_allclose(hf.veff_hf(dm), 2 * dm - 0.5 * dm)  # J - K/2
+    np.testing.assert_allclose(hf.veff_hl((0.5 * dm, 0.5 * dm)), hf.veff_hf(dm))
+    np.testing.assert_allclose(ks.veff_hl(dm), 4 * dm)
+    np.testing.assert_allclose(hf.veff_ll(dm), 4 * dm)  # the low level is SIESTA's own
+
+
 def test_make_backend_refuses_an_unknown_code():
     from embasi_qiskit_integration.backends.registry import make_backend
 
